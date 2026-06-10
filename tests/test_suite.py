@@ -56,6 +56,21 @@ from seismic_mt.engine import (
     StationConfig,
 )
 
+try:
+    from seismic_mt.visualization import (
+        plot_hudson,
+        plot_hudson_from_results,
+        mt_to_hudson,
+        hudson_to_source_type,
+        classify_hudson_region,
+        result_to_hudson_point,
+        hudson_decomposition_summary,
+        HudsonPoint,
+    )
+    HAS_VIS = True
+except ImportError:
+    HAS_VIS = False
+
 
 def _assert_close(a, b, msg="", tol=1e-6):
     assert abs(a - b) < tol, f"Values not close: {a} vs {b} | {msg}"
@@ -864,6 +879,164 @@ class TestEngine:
         assert cos_sim > 0.8, f"MT direction mismatch: cos_sim={cos_sim:.4f}"
 
 
+class TestVisualization:
+
+    def test_pure_dc_projection(self):
+        if not HAS_VIS:
+            return
+        mt = np.array([1.0, 0.0, -1.0, 0.0, 0.0, 0.0])
+        k, T = mt_to_hudson(mt)
+        _assert_close(k, 0.0, tol=1e-4, msg="Pure DC k should be 0")
+        _assert_close(T, 0.0, tol=1e-4, msg="Pure DC T should be 0")
+
+    def test_pure_clvd_positive(self):
+        if not HAS_VIS:
+            return
+        mt = np.array([2.0, -1.0, -1.0, 0.0, 0.0, 0.0])
+        k, T = mt_to_hudson(mt)
+        _assert_close(k, 1.0, tol=1e-4, msg="Pure CLVD+ k should be 1")
+        _assert_close(T, 0.0, tol=1e-4, msg="Pure CLVD+ T should be 0")
+
+    def test_pure_clvd_negative(self):
+        if not HAS_VIS:
+            return
+        mt = np.array([1.0, 1.0, -2.0, 0.0, 0.0, 0.0])
+        k, T = mt_to_hudson(mt)
+        _assert_close(k, -1.0, tol=1e-4, msg="Pure CLVD- k should be -1")
+        _assert_close(T, 0.0, tol=1e-4, msg="Pure CLVD- T should be 0")
+
+    def test_pure_isotropic_explosion(self):
+        if not HAS_VIS:
+            return
+        mt = np.array([1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+        k, T = mt_to_hudson(mt)
+        _assert_close(k, 0.0, tol=1e-4, msg="Pure ISO+ k should be 0")
+        _assert_close(T, 1.0, tol=1e-4, msg="Pure ISO+ T should be 1")
+
+    def test_pure_isotropic_collapse(self):
+        if not HAS_VIS:
+            return
+        mt = np.array([-1.0, -1.0, -1.0, 0.0, 0.0, 0.0])
+        k, T = mt_to_hudson(mt)
+        _assert_close(k, 0.0, tol=1e-4, msg="Pure ISO- k should be 0")
+        _assert_close(T, -1.0, tol=1e-4, msg="Pure ISO- T should be -1")
+
+    def test_mixed_dc_iso_positive(self):
+        if not HAS_VIS:
+            return
+        a = 0.5
+        mt = np.array([1 + a, a, -1 + a, 0.0, 0.0, 0.0])
+        k, T = mt_to_hudson(mt)
+        _assert_close(k, 0.0, tol=1e-4, msg="DC+ISO k should be 0")
+        assert T > 0, "Positive ISO should give T > 0"
+        assert T < 1, "Mixed T should be < 1"
+
+    def test_projection_bounded(self):
+        if not HAS_VIS:
+            return
+        rng = np.random.default_rng(seed=42)
+        for _ in range(50):
+            mt = rng.normal(0, 1, 6)
+            k, T = mt_to_hudson(mt)
+            assert -1.0 <= k <= 1.0, f"k out of bounds: {k}"
+            assert -1.0 <= T <= 1.0, f"T out of bounds: {T}"
+            assert abs(k) + abs(T) <= 1.0 + 1e-6, f"Out of diamond: |k|+|T|={abs(k)+abs(T)}"
+
+    def test_hudson_decomposition_dc(self):
+        if not HAS_VIS:
+            return
+        decomp = hudson_decomposition_summary(0.0, 0.0)
+        assert decomp["dc_pct"] > 90, f"DC should dominate, got {decomp}"
+
+    def test_hudson_decomposition_iso(self):
+        if not HAS_VIS:
+            return
+        decomp_pos = hudson_decomposition_summary(0.0, 1.0)
+        assert decomp_pos["iso_pct"] > 90
+        assert decomp_pos["iso_sign"] > 0
+
+        decomp_neg = hudson_decomposition_summary(0.0, -1.0)
+        assert decomp_neg["iso_pct"] > 90
+        assert decomp_neg["iso_sign"] < 0
+
+    def test_hudson_decomposition_clvd(self):
+        if not HAS_VIS:
+            return
+        decomp_pos = hudson_decomposition_summary(1.0, 0.0)
+        assert decomp_pos["clvd_pct"] > 90
+        assert decomp_pos["clvd_sign"] > 0
+
+        decomp_neg = hudson_decomposition_summary(-1.0, 0.0)
+        assert decomp_neg["clvd_pct"] > 90
+        assert decomp_neg["clvd_sign"] < 0
+
+    def test_source_type_classification(self):
+        if not HAS_VIS:
+            return
+        assert "Double-Couple" in hudson_to_source_type(0.0, 0.0)
+        assert "Isotropic" in hudson_to_source_type(0.0, 0.95)
+        assert "Isotropic" in hudson_to_source_type(0.0, -0.95)
+        assert "CLVD" in hudson_to_source_type(0.95, 0.0)
+
+    def test_result_to_hudson_point(self):
+        if not HAS_VIS:
+            return
+        result = MomentTensorResult(
+            mt=np.array([1.0, 0.0, -1.0, 0.0, 0.0, 0.0]) * 1e16,
+            dc_percentage=100.0,
+            clvd_percentage=0.0,
+            iso_percentage=0.0,
+            mw=3.5,
+        )
+        pt = result_to_hudson_point(result, label="Test Event")
+        assert isinstance(pt, HudsonPoint)
+        _assert_close(pt.k, 0.0, tol=1e-4)
+        _assert_close(pt.T, 0.0, tol=1e-4)
+        assert pt.label == "Test Event"
+        assert pt.dc_pct == 100.0
+
+    def test_hudson_plot_generation(self):
+        if not HAS_VIS:
+            return
+        points = [
+            HudsonPoint(k=0.0, T=0.0, label="DC", dc_pct=100),
+            HudsonPoint(k=1.0, T=0.0, label="CLVD+", clvd_pct=100),
+            HudsonPoint(k=0.0, T=1.0, label="ISO+", iso_pct=100),
+        ]
+        with tempfile.NamedTemporaryFile(suffix=".html", delete=False) as f:
+            temp_path = f.name
+        try:
+            plot_hudson(points, title="Test Hudson", output_path=temp_path, auto_open=False)
+            assert os.path.exists(temp_path)
+            assert os.path.getsize(temp_path) > 0
+        finally:
+            if os.path.exists(temp_path):
+                os.unlink(temp_path)
+
+    def test_hudson_plot_from_results(self):
+        if not HAS_VIS:
+            return
+        results = [
+            MomentTensorResult(
+                mt=np.array([1.0, 0.0, -1.0, 0.0, 0.0, 0.0]) * 1e16,
+                dc_percentage=100.0, mw=3.2, variance_reduction=85.0,
+            ),
+            MomentTensorResult(
+                mt=np.array([2.0, -1.0, -1.0, 0.0, 0.0, 0.0]) * 1e16,
+                clvd_percentage=100.0, mw=3.8, variance_reduction=92.0,
+            ),
+        ]
+        with tempfile.NamedTemporaryFile(suffix=".html", delete=False) as f:
+            temp_path = f.name
+        try:
+            plot_hudson_from_results(results, labels=["DC event", "CLVD event"],
+                                      title="Events", output_path=temp_path, auto_open=False)
+            assert os.path.exists(temp_path)
+        finally:
+            if os.path.exists(temp_path):
+                os.unlink(temp_path)
+
+
 def run_all_tests():
     test_classes = [
         TestSACReader,
@@ -873,6 +1046,7 @@ def run_all_tests():
         TestKernel,
         TestRegularization,
         TestEngine,
+        TestVisualization,
     ]
 
     total = 0
