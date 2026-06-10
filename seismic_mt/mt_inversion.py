@@ -1,4 +1,7 @@
+import logging
+import warnings
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -6,7 +9,24 @@ from scipy.linalg import lstsq, svd
 
 from seismic_mt.greens_function import GreensFunctionDatabase, OBS_COMPONENTS, MT_COMPONENTS
 
+logger = logging.getLogger(__name__)
+
 MT_INDICES = ["Mrr", "Mtt", "Mpp", "Mrt", "Mrp", "Mtp"]
+
+
+class SolverMethod(str, Enum):
+    LSTSQ = "lstsq"
+    TRUNCATED_SVD = "truncated_svd"
+    TIKHONOV = "tikhonov"
+    DAMPED_SVD = "damped_svd"
+    AUTO = "auto"
+
+
+class RegularizationMethod(str, Enum):
+    MANUAL = "manual"
+    L_CURVE = "l_curve"
+    GCV = "gcv"
+    GOLUB_KAHAN = "golub_kahan"
 
 
 @dataclass
@@ -41,7 +61,15 @@ class MomentTensorResult:
     condition_number: float = 0.0
     residual_norm: float = 0.0
     data_norm: float = 0.0
+    solution_norm: float = 0.0
     synthetics: Dict[str, Dict[str, np.ndarray]] = field(default_factory=dict)
+
+    solver_method: str = ""
+    regularization_param: float = 0.0
+    regularization_method: str = ""
+    effective_rank: int = 0
+    singular_values: Optional[np.ndarray] = None
+    n_singular_values_used: int = 0
 
     def to_dict(self) -> dict:
         return {
@@ -54,6 +82,11 @@ class MomentTensorResult:
             "Strike1": self.strike1, "Dip1": self.dip1, "Rake1": self.rake1,
             "Strike2": self.strike2, "Dip2": self.dip2, "Rake2": self.rake2,
             "ConditionNumber": self.condition_number,
+            "Solver": self.solver_method,
+            "RegularizationParam": self.regularization_param,
+            "RegularizationMethod": self.regularization_method,
+            "EffectiveRank": self.effective_rank,
+            "NSVUsed": self.n_singular_values_used,
         }
 
 
@@ -66,10 +99,25 @@ class InversionConfig:
     freq_max: float = 0.1
     water_level: float = 0.01
     components: List[str] = field(default_factory=lambda: ["Z", "R", "T"])
-    use_svd: bool = True
-    svd_cutoff: float = 1e-6
     constrain_trace: bool = False
+
+    solver: SolverMethod = SolverMethod.AUTO
     max_condition: float = 1e10
+
+    svd_cutoff: float = 1e-6
+    svd_min_rank: int = 2
+
+    regularization_param: float = 0.01
+    regularization_weight_matrix: Optional[np.ndarray] = None
+    regularization_method: RegularizationMethod = RegularizationMethod.GCV
+
+    reg_param_min: float = 1e-8
+    reg_param_max: float = 1e2
+    reg_param_n_points: int = 100
+    l_curve_corner_window: int = 5
+
+    auto_switch_condition_threshold: float = 1e6
+    auto_fallback_method: SolverMethod = SolverMethod.TIKHONOV
 
 
 class MomentTensorInversion:
@@ -94,15 +142,25 @@ class MomentTensorInversion:
         if self.config.constrain_trace:
             G, d = self._apply_trace_constraint(G, d)
 
-        mt = self._solve(G, d)
+        mt, solver_diag = self._solve(G, d)
 
         synthetics = self._compute_synthetics(stations, mt, depth)
 
         vr = self._compute_variance_reduction(stations, synthetics)
 
-        cond = np.linalg.cond(G) if G.shape[0] >= G.shape[1] else float("inf")
+        cond = solver_diag.get("condition_number", 0.0)
 
         result = self._decompose_mt(mt, vr, cond, depth)
+
+        result.solver_method = solver_diag.get("solver_method", "")
+        result.regularization_param = solver_diag.get("regularization_param", 0.0)
+        result.regularization_method = solver_diag.get("regularization_method", "")
+        result.effective_rank = solver_diag.get("effective_rank", 0)
+        result.singular_values = solver_diag.get("s", None)
+        result.n_singular_values_used = solver_diag.get("n_singular_values_used", 0)
+        result.residual_norm = solver_diag.get("residual_norm", 0.0)
+        result.solution_norm = solver_diag.get("solution_norm", 0.0)
+        result.data_norm = float(np.linalg.norm(d))
 
         result.synthetics = synthetics
 
@@ -190,24 +248,364 @@ class MomentTensorInversion:
         d_constrained = np.concatenate([d, constraint_val])
         return G_constrained, d_constrained
 
-    def _solve(self, G: np.ndarray, d: np.ndarray) -> np.ndarray:
-        if self.config.use_svd:
-            U, s, Vt = svd(G, full_matrices=False)
+    def _solve(self, G: np.ndarray, d: np.ndarray) -> Tuple[np.ndarray, dict]:
+        U, s, Vt = svd(G, full_matrices=False)
+        Ut_d = U.T @ d
 
-            if self.config.svd_cutoff > 0:
-                max_s = np.max(s)
-                threshold = max_s * self.config.svd_cutoff
-                keep = s > threshold
-                s = s[keep]
-                U = U[:, keep]
-                Vt = Vt[keep, :]
+        s_max = s[0] if len(s) > 0 else 1.0
+        s_min = s[-1] if len(s) > 0 else 0.0
+        cond = s_max / s_min if s_min > 0 else float("inf")
 
-            S_inv = np.diag(1.0 / s)
-            mt = Vt.T @ S_inv @ U.T @ d
+        diag = {
+            "U": U,
+            "s": s,
+            "Vt": Vt,
+            "Ut_d": Ut_d,
+            "condition_number": cond,
+            "solver_method": "",
+            "regularization_param": 0.0,
+            "regularization_method": "",
+            "effective_rank": len(s),
+            "n_singular_values_used": len(s),
+            "solution_norm": 0.0,
+            "residual_norm": 0.0,
+        }
+
+        method = self.config.solver
+        if method == SolverMethod.AUTO:
+            method = self._auto_select_solver(cond, s)
+
+        if method == SolverMethod.LSTSQ:
+            mt, residual_norm = self._solve_lstsq(G, d)
+            diag["solver_method"] = "lstsq"
+            diag["solution_norm"] = float(np.linalg.norm(mt))
+            diag["residual_norm"] = float(residual_norm) if residual_norm is not None else float(np.linalg.norm(d - G @ mt))
+
+        elif method == SolverMethod.TRUNCATED_SVD:
+            mt, n_used = self._solve_truncated_svd(U, s, Vt, Ut_d)
+            diag["solver_method"] = "truncated_svd"
+            diag["n_singular_values_used"] = n_used
+            diag["effective_rank"] = n_used
+            diag["solution_norm"] = float(np.linalg.norm(mt))
+            diag["residual_norm"] = float(np.linalg.norm(d - G @ mt))
+
+        elif method == SolverMethod.TIKHONOV:
+            mt, reg_param = self._solve_tikhonov(U, s, Vt, Ut_d, G, d)
+            diag["solver_method"] = "tikhonov"
+            diag["regularization_param"] = float(reg_param)
+            diag["regularization_method"] = self.config.regularization_method.value
+            diag["solution_norm"] = float(np.linalg.norm(mt))
+            diag["residual_norm"] = float(np.linalg.norm(d - G @ mt))
+
+        elif method == SolverMethod.DAMPED_SVD:
+            mt, reg_param = self._solve_damped_svd(U, s, Vt, Ut_d)
+            diag["solver_method"] = "damped_svd"
+            diag["regularization_param"] = float(reg_param)
+            diag["regularization_method"] = self.config.regularization_method.value
+            diag["solution_norm"] = float(np.linalg.norm(mt))
+            diag["residual_norm"] = float(np.linalg.norm(d - G @ mt))
+
         else:
-            mt, residuals, rank, sv = lstsq(G, d)
+            mt, _ = self._solve_lstsq(G, d)
+            diag["solver_method"] = "lstsq_fallback"
+            diag["solution_norm"] = float(np.linalg.norm(mt))
+            diag["residual_norm"] = float(np.linalg.norm(d - G @ mt))
 
+        if np.any(np.isnan(mt)) or np.any(np.isinf(mt)):
+            logger.warning(
+                f"Solution contains NaN/Inf with {diag['solver_method']}, "
+                f"falling back to damped SVD"
+            )
+            mt, reg_param = self._solve_damped_svd(U, s, Vt, Ut_d, force_large=True)
+            diag["solver_method"] = "damped_svd_emergency"
+            diag["regularization_param"] = float(reg_param)
+            diag["solution_norm"] = float(np.linalg.norm(mt))
+            diag["residual_norm"] = float(np.linalg.norm(d - G @ mt)) if G.shape[1] == len(mt) else 0.0
+
+        if np.any(np.isnan(mt)) or np.any(np.isinf(mt)):
+            logger.error("Solution still has NaN/Inf after emergency fallback, returning zeros")
+            mt = np.zeros(G.shape[1] if G.ndim == 2 else 6)
+            diag["solver_method"] = "zero_fallback"
+            diag["solution_norm"] = 0.0
+
+        return mt, diag
+
+    def _auto_select_solver(self, cond: float, s: np.ndarray) -> SolverMethod:
+        if cond < self.config.auto_switch_condition_threshold:
+            return SolverMethod.LSTSQ
+        elif cond < self.config.max_condition:
+            return SolverMethod.TRUNCATED_SVD
+        else:
+            return self.config.auto_fallback_method
+
+    def _solve_lstsq(self, G: np.ndarray, d: np.ndarray) -> Tuple[np.ndarray, Optional[float]]:
+        try:
+            mt, residuals, rank, sv = lstsq(G, d, lapack_driver="gelsy")
+            residual_norm = float(np.sqrt(residuals[0])) if len(residuals) > 0 else None
+            return mt, residual_norm
+        except (np.linalg.LinAlgError, ValueError) as e:
+            logger.warning(f"lstsq failed: {e}, falling back to SVD")
+            U, s, Vt = svd(G, full_matrices=False)
+            Ut_d = U.T @ d
+            mt, _ = self._solve_damped_svd(U, s, Vt, Ut_d, force_large=True)
+            return mt, None
+
+    def _solve_truncated_svd(
+        self,
+        U: np.ndarray,
+        s: np.ndarray,
+        Vt: np.ndarray,
+        Ut_d: np.ndarray,
+    ) -> Tuple[np.ndarray, int]:
+        s_max = s[0] if len(s) > 0 else 1.0
+        threshold = s_max * self.config.svd_cutoff
+
+        keep = s > threshold
+        n_keep = int(np.sum(keep))
+        min_rank = max(1, self.config.svd_min_rank)
+        if n_keep < min_rank:
+            n_keep = min_rank
+            keep = np.zeros_like(s, dtype=bool)
+            keep[:n_keep] = True
+
+        s_kept = s[keep]
+        U_kept = U[:, keep]
+        Vt_kept = Vt[keep, :]
+        Ut_d_kept = Ut_d[keep]
+
+        s_inv = 1.0 / s_kept
+        mt = Vt_kept.T @ (s_inv * Ut_d_kept)
+
+        return mt, n_keep
+
+    def _solve_tikhonov(
+        self,
+        U: np.ndarray,
+        s: np.ndarray,
+        Vt: np.ndarray,
+        Ut_d: np.ndarray,
+        G: np.ndarray,
+        d: np.ndarray,
+    ) -> Tuple[np.ndarray, float]:
+        reg_method = self.config.regularization_method
+
+        if reg_method == RegularizationMethod.MANUAL:
+            reg_param = self.config.regularization_param
+        elif reg_method == RegularizationMethod.GCV:
+            reg_param = self._gcv_optimize(U, s, Vt, Ut_d)
+        elif reg_method == RegularizationMethod.L_CURVE:
+            reg_param = self._l_curve_optimize(U, s, Vt, Ut_d)
+        elif reg_method == RegularizationMethod.GOLUB_KAHAN:
+            reg_param = self._golub_kahan_bidiag(G, d)
+        else:
+            reg_param = self.config.regularization_param
+
+        W = self.config.regularization_weight_matrix
+        if W is None:
+            mt = self._tikhonov_from_svd(U, s, Vt, Ut_d, reg_param)
+        else:
+            mt = self._tikhonov_general_form(G, d, reg_param, W)
+
+        return mt, reg_param
+
+    def _tikhonov_from_svd(
+        self,
+        U: np.ndarray,
+        s: np.ndarray,
+        Vt: np.ndarray,
+        Ut_d: np.ndarray,
+        alpha: float,
+    ) -> np.ndarray:
+        s_filter = s / (s ** 2 + alpha ** 2)
+        mt = Vt.T @ (s_filter * Ut_d)
         return mt
+
+    def _tikhonov_general_form(
+        self,
+        G: np.ndarray,
+        d: np.ndarray,
+        alpha: float,
+        W: np.ndarray,
+    ) -> np.ndarray:
+        n = G.shape[1]
+        if W.ndim == 1:
+            W_mat = np.diag(W)
+        else:
+            W_mat = W
+
+        GtG = G.T @ G
+        Gtd = G.T @ d
+        WtW = W_mat.T @ W_mat
+
+        lhs = GtG + alpha ** 2 * WtW
+        try:
+            mt = np.linalg.solve(lhs, Gtd)
+        except np.linalg.LinAlgError:
+            mt = np.linalg.lstsq(lhs, Gtd, rcond=None)[0]
+        return mt
+
+    def _gcv_function(self, alpha: float, U: np.ndarray, s: np.ndarray, Ut_d: np.ndarray) -> float:
+        n = U.shape[0]
+        filter_factors = s ** 2 / (s ** 2 + alpha ** 2)
+        residual = (1.0 - filter_factors) * Ut_d
+        residual_norm_sq = np.sum(residual ** 2)
+        trace_influence = np.sum(1.0 - filter_factors)
+        gcv = residual_norm_sq / (trace_influence ** 2 + 1e-30)
+        return gcv
+
+    def _gcv_optimize(self, U: np.ndarray, s: np.ndarray, Vt: np.ndarray, Ut_d: np.ndarray) -> float:
+        s_max = s[0] if len(s) > 0 else 1.0
+        if s_max <= 0:
+            return self.config.regularization_param
+
+        alpha_min = self.config.reg_param_min * s_max
+        alpha_max = self.config.reg_param_max * s_max
+
+        alpha_min = max(alpha_min, 1e-30 * s_max)
+        alpha_max = max(alpha_max, alpha_min * 10.0)
+
+        try:
+            log_min = np.log10(alpha_min)
+            log_max = np.log10(alpha_max)
+            n_points = self.config.reg_param_n_points
+
+            alphas = np.logspace(log_min, log_max, n_points)
+            gcv_vals = np.array([self._gcv_function(a, U, s, Ut_d) for a in alphas])
+
+            valid = np.isfinite(gcv_vals)
+            if not np.any(valid):
+                return self.config.regularization_param * s_max
+
+            best_idx = int(np.argmin(np.where(valid, gcv_vals, np.inf)))
+
+            if best_idx > 0 and best_idx < len(alphas) - 1:
+                lo = np.log10(alphas[best_idx - 1])
+                hi = np.log10(alphas[best_idx + 1])
+                fine_alphas = np.logspace(lo, hi, n_points // 2)
+                fine_gcv = np.array([self._gcv_function(a, U, s, Ut_d) for a in fine_alphas])
+                fine_valid = np.isfinite(fine_gcv)
+                if np.any(fine_valid):
+                    best_fine_idx = int(np.argmin(np.where(fine_valid, fine_gcv, np.inf)))
+                    alpha_opt = fine_alphas[best_fine_idx]
+                else:
+                    alpha_opt = alphas[best_idx]
+            else:
+                alpha_opt = alphas[best_idx]
+        except Exception as e:
+            logger.warning(f"GCV optimization failed: {e}, using default")
+            alpha_opt = self.config.regularization_param * s_max
+
+        return alpha_opt
+
+    def _l_curve_function(self, alpha: float, U: np.ndarray, s: np.ndarray, Ut_d: np.ndarray) -> Tuple[float, float]:
+        filter_factors = s / (s ** 2 + alpha ** 2)
+        residual = (1.0 - s * filter_factors) * Ut_d
+        residual_norm = np.sqrt(np.sum(residual ** 2))
+
+        solution = filter_factors * Ut_d
+        solution_norm = np.sqrt(np.sum(solution ** 2))
+
+        return residual_norm, solution_norm
+
+    def _l_curve_optimize(self, U: np.ndarray, s: np.ndarray, Vt: np.ndarray, Ut_d: np.ndarray) -> float:
+        s_max = s[0] if len(s) > 0 else 1.0
+        if s_max <= 0:
+            return self.config.regularization_param
+
+        alpha_min = self.config.reg_param_min * s_max
+        alpha_max = self.config.reg_param_max * s_max
+
+        alpha_min = max(alpha_min, 1e-30 * s_max)
+        alpha_max = max(alpha_max, alpha_min * 10.0)
+
+        log_min = np.log10(alpha_min)
+        log_max = np.log10(alpha_max)
+        alphas = np.logspace(log_min, log_max, self.config.reg_param_n_points)
+
+        rho = np.zeros(len(alphas))
+        eta = np.zeros(len(alphas))
+
+        for i, a in enumerate(alphas):
+            r, e = self._l_curve_function(a, U, s, Ut_d)
+            rho[i] = r
+            eta[i] = e
+
+        rho = np.maximum(rho, 1e-30)
+        eta = np.maximum(eta, 1e-30)
+
+        log_rho = np.log10(rho)
+        log_eta = np.log10(eta)
+
+        curvature = np.zeros(len(alphas))
+        for i in range(1, len(alphas) - 1):
+            window = self.config.l_curve_corner_window
+            start = max(0, i - window)
+            end = min(len(alphas), i + window + 1)
+
+            p1 = np.array([log_rho[start], log_eta[start]])
+            p2 = np.array([log_rho[i], log_eta[i]])
+            p3 = np.array([log_rho[end - 1], log_eta[end - 1]])
+
+            v1 = p2 - p1
+            v2 = p3 - p2
+            v1_norm = np.linalg.norm(v1)
+            v2_norm = np.linalg.norm(v2)
+
+            if v1_norm > 1e-30 and v2_norm > 1e-30:
+                cos_ang = np.dot(v1, v2) / (v1_norm * v2_norm)
+                curvature[i] = 1.0 - np.clip(cos_ang, -1, 1)
+            else:
+                curvature[i] = 0.0
+
+        if len(curvature) > 2:
+            best_idx = int(np.argmax(curvature[1:-1])) + 1
+        else:
+            best_idx = len(alphas) // 2
+        return alphas[best_idx]
+
+    def _golub_kahan_bidiag(self, G: np.ndarray, d: np.ndarray) -> float:
+        try:
+            from scipy.sparse.linalg import lsqr
+            result = lsqr(G, d, damp=0.0, atol=1e-10, btol=1e-10, iter_lim=100)
+            x0 = result[0]
+            r0 = d - G @ x0
+            beta0 = np.linalg.norm(r0)
+        except Exception:
+            beta0 = np.linalg.norm(d) * self.config.regularization_param
+
+        return beta0 * self.config.regularization_param
+
+    def _solve_damped_svd(
+        self,
+        U: np.ndarray,
+        s: np.ndarray,
+        Vt: np.ndarray,
+        Ut_d: np.ndarray,
+        force_large: bool = False,
+    ) -> Tuple[np.ndarray, float]:
+        s_max = s[0] if len(s) > 0 else 1.0
+        if s_max <= 0:
+            return np.zeros(Vt.shape[1]), 0.0
+
+        if force_large:
+            reg_param = s_max * 0.1
+        else:
+            reg_method = self.config.regularization_method
+            if reg_method == RegularizationMethod.MANUAL:
+                reg_param = self.config.regularization_param
+            elif reg_method == RegularizationMethod.GCV:
+                reg_param = self._gcv_optimize(U, s, Vt, Ut_d)
+            elif reg_method == RegularizationMethod.L_CURVE:
+                reg_param = self._l_curve_optimize(U, s, Vt, Ut_d)
+            else:
+                reg_param = self.config.regularization_param
+
+        reg_param = max(reg_param, 1e-30 * s_max)
+        s_safe = np.maximum(s, 1e-30 * s_max)
+        s_damped = s / (s_safe ** 2 + reg_param ** 2)
+        mt = Vt.T @ (s_damped * Ut_d)
+
+        return mt, reg_param
 
     def _compute_synthetics(
         self,

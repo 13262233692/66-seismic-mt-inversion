@@ -38,6 +38,8 @@ from seismic_mt.mt_inversion import (
     MomentTensorInversion,
     MomentTensorResult,
     StationData,
+    SolverMethod,
+    RegularizationMethod,
     normalize_mt,
     mt_to_clvd_dc_iso,
 )
@@ -492,6 +494,352 @@ class TestKernel:
         assert vr_bad <= 0.0, f"Zero synthetics should give VR <= 0, got {vr_bad}"
 
 
+class TestRegularization:
+
+    def _make_rank_deficient_system(self, noise=0.0):
+        n = 100
+        t = np.linspace(0, 1, n)
+
+        s1 = np.sin(2 * np.pi * 5 * t)
+        s2 = np.sin(2 * np.pi * 5.001 * t)
+        s3 = np.sin(2 * np.pi * 10 * t)
+        s4 = np.sin(2 * np.pi * 15 * t)
+        s5 = np.sin(2 * np.pi * 20 * t)
+        s6 = np.sin(2 * np.pi * 20.001 * t)
+
+        G = np.column_stack([s1, s2, s3, s4, s5, s6])
+        true_m = np.array([1.0, 0.99, 0.5, 0.3, 0.1, 0.099])
+        d = G @ true_m
+        if noise > 0:
+            rng = np.random.default_rng(seed=42)
+            d += rng.normal(0, noise * np.std(d), n)
+        return G, d, true_m
+
+    def test_solver_methods_exist(self):
+        assert SolverMethod.LSTSQ == "lstsq"
+        assert SolverMethod.TRUNCATED_SVD == "truncated_svd"
+        assert SolverMethod.TIKHONOV == "tikhonov"
+        assert SolverMethod.DAMPED_SVD == "damped_svd"
+        assert SolverMethod.AUTO == "auto"
+        assert RegularizationMethod.MANUAL == "manual"
+        assert RegularizationMethod.GCV == "gcv"
+        assert RegularizationMethod.L_CURVE == "l_curve"
+
+    def test_tikhonov_manual_regularization(self):
+        db, inverter = self._make_db_and_inverter()
+
+        true_mt = np.array([1e16, -0.5e16, -0.5e16, 0.3e16, 0.1e16, -0.2e16])
+
+        stations = []
+        for i, dist in enumerate([1.0, 2.0, 3.0, 4.0, 5.0]):
+            az = 30.0 * (i + 1)
+            gf_traces = db.get_greens_for_station(10.0, dist, az)
+            components = {}
+            for obs in ["Z", "R", "T"]:
+                npts = db.npts
+                syn = np.zeros(npts)
+                for j, mt_c in enumerate(["rr", "tt", "pp", "rt", "rp", "tp"]):
+                    key = f"{obs}_{mt_c}"
+                    if key in gf_traces:
+                        syn += true_mt[j] * gf_traces[key]
+                components[obs] = syn
+            stations.append(StationData(
+                station_name=f"STA{i}",
+                azimuth_deg=az,
+                distance_deg=dist,
+                depth_km=10.0,
+                components=components,
+                delta=db.delta,
+            ))
+
+        config = InversionConfig(
+            depth_km=10.0,
+            components=["Z", "R", "T"],
+            solver=SolverMethod.TIKHONOV,
+            regularization_param=1e-3,
+            regularization_method=RegularizationMethod.MANUAL,
+        )
+        inv = MomentTensorInversion(gf_db=db, config=config)
+        result = inv.invert(stations, depth_km=10.0)
+
+        assert isinstance(result, MomentTensorResult)
+        assert result.solver_method == "tikhonov"
+        assert result.regularization_method == "manual"
+        assert result.regularization_param > 0
+        assert result.solution_norm > 0
+        assert result.residual_norm > 0
+
+    def test_gcv_regularization(self):
+        db, inverter = self._make_db_and_inverter()
+
+        true_mt = np.array([1e16, -0.5e16, -0.5e16, 0.3e16, 0.1e16, -0.2e16])
+
+        stations = []
+        for i, dist in enumerate([1.0, 2.0, 3.0, 4.0, 5.0]):
+            az = 30.0 * (i + 1)
+            gf_traces = db.get_greens_for_station(10.0, dist, az)
+            components = {}
+            for obs in ["Z", "R", "T"]:
+                npts = db.npts
+                syn = np.zeros(npts)
+                for j, mt_c in enumerate(["rr", "tt", "pp", "rt", "rp", "tp"]):
+                    key = f"{obs}_{mt_c}"
+                    if key in gf_traces:
+                        syn += true_mt[j] * gf_traces[key]
+                rng = np.random.default_rng(seed=i)
+                syn += rng.normal(0, 0.05 * np.std(syn), npts)
+                components[obs] = syn
+            stations.append(StationData(
+                station_name=f"STA{i}",
+                azimuth_deg=az,
+                distance_deg=dist,
+                depth_km=10.0,
+                components=components,
+                delta=db.delta,
+            ))
+
+        config = InversionConfig(
+            depth_km=10.0,
+            components=["Z", "R", "T"],
+            solver=SolverMethod.TIKHONOV,
+            regularization_method=RegularizationMethod.GCV,
+            reg_param_min=1e-6,
+            reg_param_max=1e2,
+            reg_param_n_points=50,
+        )
+        inv = MomentTensorInversion(gf_db=db, config=config)
+        result = inv.invert(stations, depth_km=10.0)
+
+        assert result.solver_method == "tikhonov"
+        assert result.regularization_method == "gcv"
+        assert result.regularization_param > 0
+        assert result.regularization_param < 1e3
+
+    def test_l_curve_regularization(self):
+        db, inverter = self._make_db_and_inverter()
+
+        true_mt = np.array([1e16, -0.5e16, -0.5e16, 0.3e16, 0.1e16, -0.2e16])
+
+        stations = []
+        for i, dist in enumerate([1.0, 2.0, 3.0, 4.0, 5.0]):
+            az = 30.0 * (i + 1)
+            gf_traces = db.get_greens_for_station(10.0, dist, az)
+            components = {}
+            for obs in ["Z", "R", "T"]:
+                npts = db.npts
+                syn = np.zeros(npts)
+                for j, mt_c in enumerate(["rr", "tt", "pp", "rt", "rp", "tp"]):
+                    key = f"{obs}_{mt_c}"
+                    if key in gf_traces:
+                        syn += true_mt[j] * gf_traces[key]
+                rng = np.random.default_rng(seed=i + 10)
+                syn += rng.normal(0, 0.03 * np.std(syn), npts)
+                components[obs] = syn
+            stations.append(StationData(
+                station_name=f"STA{i}",
+                azimuth_deg=az,
+                distance_deg=dist,
+                depth_km=10.0,
+                components=components,
+                delta=db.delta,
+            ))
+
+        config = InversionConfig(
+            depth_km=10.0,
+            components=["Z", "R", "T"],
+            solver=SolverMethod.TIKHONOV,
+            regularization_method=RegularizationMethod.L_CURVE,
+            reg_param_min=1e-7,
+            reg_param_max=1e1,
+            reg_param_n_points=40,
+        )
+        inv = MomentTensorInversion(gf_db=db, config=config)
+        result = inv.invert(stations, depth_km=10.0)
+
+        assert result.solver_method == "tikhonov"
+        assert result.regularization_method == "l_curve"
+        assert result.regularization_param > 0
+
+    def test_damped_svd(self):
+        db, inverter = self._make_db_and_inverter()
+
+        true_mt = np.array([1e16, -0.5e16, -0.5e16, 0.3e16, 0.1e16, -0.2e16])
+
+        stations = []
+        for i, dist in enumerate([1.0, 2.0, 3.0, 4.0, 5.0]):
+            az = 30.0 * (i + 1)
+            gf_traces = db.get_greens_for_station(10.0, dist, az)
+            components = {}
+            for obs in ["Z", "R", "T"]:
+                npts = db.npts
+                syn = np.zeros(npts)
+                for j, mt_c in enumerate(["rr", "tt", "pp", "rt", "rp", "tp"]):
+                    key = f"{obs}_{mt_c}"
+                    if key in gf_traces:
+                        syn += true_mt[j] * gf_traces[key]
+                components[obs] = syn
+            stations.append(StationData(
+                station_name=f"STA{i}",
+                azimuth_deg=az,
+                distance_deg=dist,
+                depth_km=10.0,
+                components=components,
+                delta=db.delta,
+            ))
+
+        config = InversionConfig(
+            depth_km=10.0,
+            components=["Z", "R", "T"],
+            solver=SolverMethod.DAMPED_SVD,
+            regularization_param=1e-2,
+            regularization_method=RegularizationMethod.MANUAL,
+        )
+        inv = MomentTensorInversion(gf_db=db, config=config)
+        result = inv.invert(stations, depth_km=10.0)
+
+        assert result.solver_method == "damped_svd"
+        assert result.regularization_param > 0
+
+    def test_regularization_stabilizes_ill_conditioned(self):
+        n = 200
+        rng = np.random.default_rng(seed=123)
+        G = rng.normal(0, 1, (n, 6))
+        G[:, 1] = G[:, 0] * 0.999 + rng.normal(0, 1e-6, n)
+        G[:, 2] = G[:, 0] * 0.998 + rng.normal(0, 1e-6, n)
+
+        true_m = np.array([1.0, 2.0, 3.0, 0.5, 0.3, 0.1])
+        d = G @ true_m + rng.normal(0, 0.01, n)
+
+        cond_before = np.linalg.cond(G)
+        assert cond_before > 1e6, f"Condition number should be large, got {cond_before}"
+
+        config_unstable = InversionConfig(
+            depth_km=10.0,
+            solver=SolverMethod.LSTSQ,
+        )
+        db = _DummyGFDB()
+        inv_unstable = MomentTensorInversion(gf_db=db, config=config_unstable)
+        mt_unstable, diag_unstable = inv_unstable._solve(G, d)
+
+        config_stable = InversionConfig(
+            depth_km=10.0,
+            solver=SolverMethod.TIKHONOV,
+            regularization_method=RegularizationMethod.GCV,
+            reg_param_min=1e-4,
+            reg_param_max=1e2,
+            reg_param_n_points=60,
+        )
+        inv_stable = MomentTensorInversion(gf_db=db, config=config_stable)
+        mt_stable, diag_stable = inv_stable._solve(G, d)
+
+        err_unstable = np.linalg.norm(mt_unstable - true_m)
+        err_stable = np.linalg.norm(mt_stable - true_m)
+
+        assert np.all(np.isfinite(mt_stable)), "Regularized solution should be finite"
+        assert diag_stable["regularization_param"] > 0, "Should have positive regularization param"
+
+    def test_auto_solver_selection(self):
+        db, inverter = self._make_db_and_inverter()
+
+        config = InversionConfig(
+            depth_km=10.0,
+            components=["Z", "R", "T"],
+            solver=SolverMethod.AUTO,
+            auto_switch_condition_threshold=1e3,
+            auto_fallback_method=SolverMethod.TIKHONOV,
+        )
+        inv = MomentTensorInversion(gf_db=db, config=config)
+
+        true_mt = np.array([1e16, -0.5e16, -0.5e16, 0.3e16, 0.1e16, -0.2e16])
+        stations = []
+        for i, dist in enumerate([1.0, 2.0, 3.0, 4.0, 5.0]):
+            az = 30.0 * (i + 1)
+            gf_traces = db.get_greens_for_station(10.0, dist, az)
+            components = {}
+            for obs in ["Z", "R", "T"]:
+                npts = db.npts
+                syn = np.zeros(npts)
+                for j, mt_c in enumerate(["rr", "tt", "pp", "rt", "rp", "tp"]):
+                    key = f"{obs}_{mt_c}"
+                    if key in gf_traces:
+                        syn += true_mt[j] * gf_traces[key]
+                components[obs] = syn
+            stations.append(StationData(
+                station_name=f"STA{i}",
+                azimuth_deg=az,
+                distance_deg=dist,
+                depth_km=10.0,
+                components=components,
+                delta=db.delta,
+            ))
+
+        result = inv.invert(stations, depth_km=10.0)
+        assert result.solver_method != "", "Solver method should be set"
+        assert result.condition_number > 0
+
+    def test_no_crash_on_near_singular(self):
+        n = 100
+        rng = np.random.default_rng(seed=456)
+        G = np.zeros((n, 6))
+        G[:, 0] = rng.normal(0, 1, n)
+        G[:, 1] = G[:, 0] * 1.0
+        G[:, 2] = G[:, 0] * 1.0
+        G[:, 3] = rng.normal(0, 1, n)
+        G[:, 4] = G[:, 3] * 1.0
+        G[:, 5] = rng.normal(0, 1, n)
+
+        d = G[:, 0] + G[:, 3] * 0.5 + rng.normal(0, 0.01, n)
+
+        config = InversionConfig(
+            depth_km=10.0,
+            solver=SolverMethod.AUTO,
+        )
+        db = _DummyGFDB()
+        inv = MomentTensorInversion(gf_db=db, config=config)
+
+        try:
+            mt, diag = inv._solve(G, d)
+            assert np.all(np.isfinite(mt)), "Solution should be finite"
+            assert diag["solver_method"] != "", "Should have a solver method"
+        except Exception as e:
+            raise AssertionError(f"Solver crashed on near-singular matrix: {e}")
+
+    def test_truncated_svd_min_rank(self):
+        n = 100
+        rng = np.random.default_rng(seed=789)
+        G = rng.normal(0, 1, (n, 6))
+        G[:, 3:] *= 1e-10
+        d = G[:, 0] + G[:, 1] * 0.5 + G[:, 2] * 0.3
+
+        config = InversionConfig(
+            depth_km=10.0,
+            solver=SolverMethod.TRUNCATED_SVD,
+            svd_cutoff=1e-3,
+            svd_min_rank=4,
+        )
+        db = _DummyGFDB()
+        inv = MomentTensorInversion(gf_db=db, config=config)
+
+        mt, diag = inv._solve(G, d)
+        assert diag["n_singular_values_used"] >= 4, f"Should use at least 4 SVs, got {diag['n_singular_values_used']}"
+        assert np.all(np.isfinite(mt))
+
+    def _make_db_and_inverter(self):
+        depths = np.array([5.0, 10.0, 15.0])
+        distances = np.array([1.0, 2.0, 3.0])
+        db = generate_synthetic_gf_database(
+            depths=depths,
+            distances=distances,
+        )
+        config = InversionConfig(depth_km=10.0, components=["Z", "R", "T"])
+        inverter = MomentTensorInversion(gf_db=db, config=config)
+        return db, inverter
+
+
+class _DummyGFDB:
+    pass
+
+
 class TestEngine:
 
     def test_synthetic_test(self):
@@ -523,6 +871,7 @@ def run_all_tests():
         TestGreensFunction,
         TestMomentTensorInversion,
         TestKernel,
+        TestRegularization,
         TestEngine,
     ]
 

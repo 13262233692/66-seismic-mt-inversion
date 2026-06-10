@@ -23,6 +23,8 @@ from seismic_mt.mt_inversion import (
     MomentTensorInversion,
     MomentTensorResult,
     StationData,
+    SolverMethod,
+    RegularizationMethod,
     normalize_mt,
 )
 from seismic_mt.kernel import jit_normalize, jit_taper
@@ -52,8 +54,10 @@ class EngineConfig:
     time_after: float = 35.0
     components: List[str] = field(default_factory=lambda: ["Z", "R", "T"])
     output_type: str = "DISP"
-    use_svd: bool = True
+    solver: SolverMethod = SolverMethod.AUTO
     svd_cutoff: float = 1e-6
+    regularization_param: float = 0.01
+    regularization_method: RegularizationMethod = RegularizationMethod.GCV
     constrain_trace: bool = False
     taper_fraction: float = 0.05
     depth_search: bool = False
@@ -247,8 +251,10 @@ class SeismicInversionEngine:
             freq_max=self.config.freq_max,
             water_level=self.config.water_level,
             components=self.config.components,
-            use_svd=self.config.use_svd,
+            solver=self.config.solver,
             svd_cutoff=self.config.svd_cutoff,
+            regularization_param=self.config.regularization_param,
+            regularization_method=self.config.regularization_method,
             constrain_trace=self.config.constrain_trace,
         )
 
@@ -334,8 +340,10 @@ class SeismicInversionEngine:
             freq_min=self.config.freq_min,
             freq_max=self.config.freq_max,
             components=self.config.components,
-            use_svd=self.config.use_svd,
+            solver=self.config.solver,
             svd_cutoff=self.config.svd_cutoff,
+            regularization_param=self.config.regularization_param,
+            regularization_method=self.config.regularization_method,
             constrain_trace=self.config.constrain_trace,
         )
 
