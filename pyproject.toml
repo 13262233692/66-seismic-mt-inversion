@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "seismic-mt-inversion"
+version = "1.0.0"
+description = "Seismic Moment Tensor Inversion Engine — SAC waveform decoding, instrument response removal, and 6-component moment tensor least-squares inversion"
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.22",
+    "scipy>=1.9",
+    "numba>=0.56",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
+[tool.setuptools.packages.find]
+include = ["seismic_mt*"]

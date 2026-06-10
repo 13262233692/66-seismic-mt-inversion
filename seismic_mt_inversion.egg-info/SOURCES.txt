@@ -1,0 +1,15 @@
+README.md
+pyproject.toml
+seismic_mt/__init__.py
+seismic_mt/engine.py
+seismic_mt/greens_function.py
+seismic_mt/instrument_response.py
+seismic_mt/kernel.py
+seismic_mt/mt_inversion.py
+seismic_mt/sac_reader.py
+seismic_mt_inversion.egg-info/PKG-INFO
+seismic_mt_inversion.egg-info/SOURCES.txt
+seismic_mt_inversion.egg-info/dependency_links.txt
+seismic_mt_inversion.egg-info/requires.txt
+seismic_mt_inversion.egg-info/top_level.txt
+tests/test_suite.py
